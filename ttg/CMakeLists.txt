@@ -73,6 +73,7 @@ set(ttg-impl-headers
 set(ttg_device_headers
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/device.h
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/task.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/scratch.h
     )
 set(ttg-headers
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg.h

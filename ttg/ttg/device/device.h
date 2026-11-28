@@ -202,3 +202,5 @@ namespace ttg::device {
 #endif // TTG_HAVE_LEVEL_ZERO
 
 } // namespace ttg
+
+#include "ttg/device/scratch.h"

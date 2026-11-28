@@ -105,6 +105,7 @@
 #endif //PARSEC_HAVE_DEV_LEVEL_ZERO_SUPPORT
 
 #include <parsec/mca/device/device_gpu.h>
+#include "ttg/parsec/stream_scratch.h"
 
 #if defined(TTG_HAVE_PARSEC_DEV_BATCH)
 /* OR'd into a device incarnation's type to mark it as eligible for
@@ -1233,6 +1234,12 @@ namespace ttg_parsec {
       }
     }
     detail::all_devices_peer_access = all_peer_access;
+
+#if defined(TTG_PARSEC_HAVE_STREAM_SCRATCH)
+    /* the per-stream scratch regions (ttg::device::scratch()) are freed before PaRSEC
+     * releases the devices; no device work is pending at that point */
+    parsec_context_at_fini(&detail::stream_scratch_fini, nullptr);
+#endif
   }
   inline void ttg_finalize() {
     // We need to notify the current taskpool of termination if we are in user termination detection mode
@@ -1941,12 +1948,14 @@ namespace ttg_parsec {
         parsec_cuda_exec_stream_t *cuda_stream = (parsec_cuda_exec_stream_t *)gpu_stream;
         int device = detail::parsec_device_to_ttg_device(gpu_device->super.device_index);
         ttg::device::detail::set_current(device, cuda_stream->cuda_stream);
+        detail::stream_scratch_enter(gpu_device, gpu_stream, device, cuda_stream->cuda_stream);
       }
 #elif defined(PARSEC_HAVE_DEV_HIP_SUPPORT) && defined(TTG_HAVE_HIP)
       {
         parsec_hip_exec_stream_t *hip_stream = (parsec_hip_exec_stream_t *)gpu_stream;
         int device = detail::parsec_device_to_ttg_device(gpu_device->super.device_index);
         ttg::device::detail::set_current(device, hip_stream->hip_stream);
+        detail::stream_scratch_enter(gpu_device, gpu_stream, device, hip_stream->hip_stream);
       }
 #elif defined(PARSEC_HAVE_DEV_LEVEL_ZERO_SUPPORT) && defined(TTG_HAVE_LEVEL_ZERO)
       {
@@ -2005,6 +2014,9 @@ namespace ttg_parsec {
                 (policy.max_ns == 0 || task->dev_ptr->batch_waits == 0 ||
                  parsec_gpu_task_batch_wait_elapsed(gpu_task) < policy.max_ns)) {
               ++task->dev_ptr->batch_waits;
+#if defined(TTG_PARSEC_HAVE_STREAM_SCRATCH)
+              detail::stream_scratch_exit();
+#endif
               return PARSEC_HOOK_RETURN_BATCH_WAIT;
             }
           }
@@ -2178,6 +2190,9 @@ namespace ttg_parsec {
       } // for (;;)
 
       ttg::device::detail::reset_current();
+#if defined(TTG_PARSEC_HAVE_STREAM_SCRATCH)
+      detail::stream_scratch_exit();
+#endif
 
       if (any_pending) return PARSEC_HOOK_RETURN_AGAIN;
 

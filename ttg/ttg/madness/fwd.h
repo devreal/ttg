@@ -86,6 +86,8 @@ namespace ttg_madness {
 
   inline int num_devices();
 
+  inline void reserve_scratch(int device, std::size_t bytes);
+
 }  // namespace ttg_madness
 
 #endif  // TTG_MADNESS_FWD_H

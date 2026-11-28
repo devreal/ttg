@@ -94,6 +94,8 @@ namespace ttg_parsec {
 
   inline int num_devices();
 
+  inline void reserve_scratch(int device, std::size_t bytes);
+
   template<typename T>
   parsec_data_t* buffer_data(T&& buffer);
 
