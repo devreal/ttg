@@ -145,6 +145,10 @@ namespace ttg::device {
        * parsec backend's device_static_submit). */
       TTG_DEVICE_CORO_WAIT_BATCH,
       TTG_DEVICE_CORO_WAIT_KERNEL,
+      /* suspended inside ttg::device::wait_final(): the task needs the device
+       * for nothing else, the runtime resumes it on a worker thread once its
+       * device work completed (see the parsec backend's device_static_op) */
+      TTG_DEVICE_CORO_WAIT_FINAL,
       TTG_DEVICE_CORO_SENDOUT,
       TTG_DEVICE_CORO_COMPLETE,
       /* suspended inside ttg::device::suspend(); the runtime will resume the
@@ -188,6 +192,22 @@ namespace ttg::device {
       }
     };
 
+    template <typename... Ts>
+    struct wait_final_t {
+      std::tuple<std::add_lvalue_reference_t<Ts>...> ties;
+
+      /* always suspend */
+      constexpr bool await_ready() const noexcept { return false; }
+
+      /* always suspend */
+      template <typename Promise>
+      constexpr void await_suspend(ttg::coroutine_handle<Promise>) const noexcept {}
+
+      /* the host copies were marked current when the task suspended (see
+       * device_task_promise_type::await_transform), nothing to do here */
+      void await_resume() noexcept {}
+    };
+
     /* the awaiter behind ttg::device::coop(); stores this task's batch
      * arguments (a copy of the tuple of references built by coop(), kept
      * alive as part of this awaiter, which itself lives in the coroutine
@@ -227,6 +247,27 @@ namespace ttg::device {
          ...),
         "Only ttg::Buffer and ttg::devicescratch can be waited on!");
     return detail::wait_kernel_t<std::remove_reference_t<Buffers>...>{std::tie(std::forward<Buffers>(args)...)};
+  }
+
+  /**
+   * Like \sa ttg::device::wait, but also tells the runtime that the task will not use
+   * the device again: no kernels, transfers, ttg::device::current_stream() or
+   * ttg::device::wait() after it. The task is resumed on a worker thread instead of the
+   * thread managing the device, once the submitted kernels and the transfers of the
+   * provided ttg::Buffer and ttg::devicescratch to the host completed. The task's sends
+   * then also run on that worker. If a send requires data to be pushed out to the host,
+   * the runtime hands the task back to the device for that, so prefer
+   * \sa ttg::device::wait for tasks that usually push their data out.
+   * Must only be called after awaiting \sa ttg::device::select has resumed.
+   */
+  template <typename... Buffers>
+  [[nodiscard]]
+  inline auto wait_final(Buffers &&...args) {
+    static_assert(
+        ((ttg::meta::is_buffer_v<std::decay_t<Buffers>> || ttg::meta::is_devicescratch_v<std::decay_t<Buffers>>) &&
+         ...),
+        "Only ttg::Buffer and ttg::devicescratch can be waited on!");
+    return detail::wait_final_t<std::remove_reference_t<Buffers>...>{std::tie(std::forward<Buffers>(args)...)};
   }
 
   /**
@@ -838,6 +879,19 @@ namespace ttg::device {
         return a;
       }
 
+      template<typename... Ts>
+      auto await_transform(detail::wait_final_t<Ts...>&& a) {
+        if constexpr (sizeof...(Ts) > 0) {
+          TTG_IMPL_NS::mark_device_out(a.ties);
+          /* the host copies become current once the transfers queued above complete,
+           * which happens before the task is resumed; update the metadata now, while
+           * the device still holds the task's data */
+          TTG_IMPL_NS::post_device_out(a.ties);
+        }
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL;
+        return a;
+      }
+
       ttg::suspend_always await_transform(device::detail::send_list&& v) {
         m_sends = std::move(v);
         m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
@@ -903,7 +957,13 @@ namespace ttg::device {
       ttg::device::Task get_return_object() { return {detail::device_task_handle_type::from_promise(*this)}; }
 
       void unhandled_exception() {
-        std::cerr << "Task coroutine caught an unhandled exception!" << std::endl;
+        try {
+          throw;
+        } catch (const std::exception& e) {
+          std::cerr << "Task coroutine caught an unhandled exception: " << e.what() << std::endl;
+        } catch (...) {
+          std::cerr << "Task coroutine caught an unhandled exception!" << std::endl;
+        }
         throw; // fwd
       }
 

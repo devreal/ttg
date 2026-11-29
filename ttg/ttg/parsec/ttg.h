@@ -92,6 +92,11 @@
 #include <parsec/parsec_internal.h>
 #include <parsec/scheduling.h>
 #include <parsec/remote_dep.h>
+
+#if defined(PARSEC_GPU_TASK_HAS_RESCHEDULE_HOOK)
+/* ttg::device::wait_final resumes device tasks on a worker thread */
+#define TTG_PARSEC_HAVE_WAIT_FINAL 1
+#endif
 #include <parsec/utils/mca_param.h>
 
 #ifdef PARSEC_HAVE_DEV_CUDA_SUPPORT
@@ -1937,7 +1942,8 @@ namespace ttg_parsec {
              head_state == ttg::device::detail::TTG_DEVICE_CORO_WAIT_KERNEL ||
              head_state == ttg::device::detail::TTG_DEVICE_CORO_SUSPENDED ||
              head_state == ttg::device::detail::TTG_DEVICE_CORO_SENDOUT ||
-             (head_state == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE && !is_singleton(gpu_task)));
+             ((head_state == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE ||
+               head_state == ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL) && !is_singleton(gpu_task)));
 
       /* Never batch a task re-entering purely to resolve a pending kernel wait;
        * only tasks fresh off their select() (WAIT_TRANSFER) can become a batch head. */
@@ -2177,6 +2183,15 @@ namespace ttg_parsec {
               state == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE) {
             /* the task started sending (or returned immediately) so we won't come back for it */
             discard_tmp_flows(cur, mtask);
+          } else if (state == ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL) {
+            /* the task is done with the device: once its work completed, PaRSEC hands it back
+             * to a worker, where device_static_op resumes it (see ttg::device::wait_final) */
+            discard_tmp_flows(cur, mtask);
+#if defined(TTG_PARSEC_HAVE_WAIT_FINAL)
+            cur->reschedule_hook = 1;
+#else
+            throw std::runtime_error("ttg::device::wait_final requires PaRSEC with parsec_gpu_task_t::reschedule_hook");
+#endif
           } else {
             any_pending = true;
             if (state != TTG_DEVICE_CORO_WAIT_KERNEL) all_wait_kernel = false;
@@ -2225,6 +2240,35 @@ namespace ttg_parsec {
     }
 
     /**
+     * Set up the device task of \p task in the task's storage, with every flow unused.
+     * The constructor zeroes it and the static allocator only destructs it once PaRSEC
+     * releases it. Also used to set up a new device task for the pushout of a task that
+     * waited in ttg::device::wait_final (see device_static_op).
+     */
+    static parsec_gpu_task_t *init_gpu_task(task_t *task) {
+      parsec_gpu_task_t *gpu_task = &task->dev_state.m_gpu_task;
+      PARSEC_OBJ_CONSTRUCT(gpu_task, parsec_gpu_task_t, &parsec_obj_static_allocator);
+      gpu_task->ec = &task->parsec_task;
+      gpu_task->task_type = 0; // user task
+      gpu_task->last_data_check_epoch = std::numeric_limits<uint64_t>::max(); // used internally
+      gpu_task->pushout = 0;
+      gpu_task->submit = &TT::device_static_submit;
+      parsec_flow_t *flows = task->dev_ptr->flows;
+      /* set up flow information so it is available for pushout */
+      for (uint8_t i = 0; i < MAX_PARAM_COUNT; ++i) {
+        gpu_task->flow[i] = &flows[i]; // will be set in register_device_memory
+        /* ignore the flow */
+        flows[i] = parsec_flow_t{.name = nullptr,
+                                 .sym_type = PARSEC_FLOW_ACCESS_NONE,
+                                 .flow_flags = 0,
+                                 .flow_index = i,
+                                 .flow_datatype_mask = ~0 };
+        task->parsec_task.data[i].data_in = nullptr;
+      }
+      return gpu_task;
+    }
+
+    /**
      * Prepare-input callback called by PaRSEC before selecting a device.
      * Runs the task's coroutine until it has collected its inputs in
      * ttg::device::select() and sets up the flows accordingly.
@@ -2238,26 +2282,7 @@ namespace ttg_parsec {
       parsec_gpu_task_t *gpu_task = task->dev_ptr->gpu_task;
       if (gpu_task == nullptr) {
 
-        /* set up the device task in the task's storage; the constructor zeroes it and
-         * the static allocator only destructs it once PaRSEC releases it */
-        gpu_task = &task->dev_state.m_gpu_task;
-        PARSEC_OBJ_CONSTRUCT(gpu_task, parsec_gpu_task_t, &parsec_obj_static_allocator);
-        gpu_task->ec = parsec_task;
-        gpu_task->task_type = 0; // user task
-        gpu_task->last_data_check_epoch = std::numeric_limits<uint64_t>::max(); // used internally
-        gpu_task->pushout = 0;
-        gpu_task->submit = &TT::device_static_submit;
-        parsec_flow_t *flows = task->dev_ptr->flows;
-        /* set up flow information so it is available for pushout */
-        for (uint8_t i = 0; i < MAX_PARAM_COUNT; ++i) {
-          gpu_task->flow[i] = &flows[i]; // will be set in register_device_memory
-          /* ignore the flow */
-          flows[i] = parsec_flow_t{.name = nullptr,
-                                   .sym_type = PARSEC_FLOW_ACCESS_NONE,
-                                   .flow_flags = 0,
-                                   .flow_index = i,
-                                   .flow_datatype_mask = ~0 };
-        }
+        gpu_task = init_gpu_task(task);
 
         // one way to force the task device
         // currently this will probably break all of PaRSEC if this hint
@@ -2367,6 +2392,27 @@ namespace ttg_parsec {
 
       parsec_gpu_task_t *gpu_task = task->dev_ptr->gpu_task;
 
+      if (dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL) {
+        /* the device completed the task's work and handed it back to us (see
+         * ttg::device::wait_final): finish the task here, on a worker. PaRSEC released
+         * the device task, set up a new one, with no flows, so that the sends can request
+         * pushouts, which add read-only flows to it (see copy_mark_pushout). */
+        /* dev_ptr->gpu_task still points to the storage of the released device task */
+        gpu_task = init_gpu_task(task);
+        task->dev_ptr->gpu_task = gpu_task;
+        /* the ring of the first pass is gone: the device may chain this task with others
+         * waiting for a pushout, and device_static_submit then reads the head from here */
+        task->dev_ptr->batch_ring_head = gpu_task;
+        detail::parsec_ttg_caller = task;
+        auto old_output_tls_ptr = task->tt->outputs_tls_ptr_accessor();
+        task->tt->set_outputs_tls_ptr();
+        dev_task.resume();
+        task->tt->set_outputs_tls_ptr(old_output_tls_ptr);
+        detail::parsec_ttg_caller = nullptr;
+        assert(dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_SENDOUT ||
+               dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE);
+      }
+
       if (dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_SENDOUT) {
         /* check if any of the copies needs to be pushed out
          * if so, we need to push the task into the scheduler where the pushout can happen */
@@ -2374,6 +2420,12 @@ namespace ttg_parsec {
           release_gpu_task();
           return PARSEC_HOOK_RETURN_DONE;
         }
+#if defined(TTG_HAVE_PARSEC_DEV_BATCH)
+        /* The device moves the task only for its pushout: let it share a ring only with
+         * other such tasks of this TT, never with tasks fresh off their select(), which a
+         * ring headed by a task at SENDOUT would not resume (see device_static_submit). */
+        gpu_task->batch_key = &task->tt->self;
+#endif  // defined(TTG_HAVE_PARSEC_DEV_BATCH)
       }
 
       if (dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE) {
