@@ -401,7 +401,16 @@ public:
     /* make sure it's a valid copy */
     assert(m_data->device_copies[parsec_id] != nullptr);
     m_data->owner_device = parsec_id;
-    m_data->device_copies[parsec_id]->version = m_data->device_copies[0]->version;
+    /* the owner's copy is now the newest: above every other copy's version, and above 0, which
+     * means "no data". A buffer received from another process is allocated without data (host
+     * version 0) and then set to the copy the data arrives in; at version 0 that copy counted as
+     * empty, so a task taking the buffer over as a writer selected it without staging it in and
+     * computed on uninitialized device memory. */
+    uint32_t newest = 0;
+    for (int i = 0; i < parsec_nb_devices; ++i) {
+      if (nullptr != m_data->device_copies[i]) newest = std::max(newest, m_data->device_copies[i]->version);
+    }
+    m_data->device_copies[parsec_id]->version = newest + 1;
     m_data->device_copies[parsec_id]->coherency_state = PARSEC_DATA_COHERENCY_EXCLUSIVE;
   }
 
