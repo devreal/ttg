@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: BSD-3-Clause
 //#define TTG_USE_USER_TERMDET 1
 #include "ttg.h"
+#include "ttg/device/portable.h"
 
 #include "chrono.h"
 
@@ -51,11 +52,11 @@ auto make_ttg<1>() {
       send<0>(0, A{});
     }, edges(), edges(I2N));
 
-  auto next = make_tt<ES, int>([=](const int &key, auto&& value) -> ttg::device::Task {
+  auto next = make_tt<ES, int>([=](const int &key, auto&& value) -> TTG_DEVICE_TASK {
     //++task_counter;
-    co_await ttg::device::select(value.b);
+    TTG_DEVICE_AWAIT(ttg::device::select(value.b));
     if (key < NUM_TASKS) {
-      co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(value)));
+      TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(value))));
     } else {
     }
   } , edges(fuse(I2N, N2N)), edges(N2N));
@@ -74,11 +75,11 @@ auto make_ttg<2>() {
     send<1>(0, A{});
   }, edges(), edges(I2N1, I2N2));
 
-  auto next = make_tt<ES, int>([=](const int &key, A&& v1, A&& v2) -> ttg::device::Task {
-    co_await ttg::device::select(v1.b, v2.b);
+  auto next = make_tt<ES, int>([=](const int &key, A&& v1, A&& v2) -> TTG_DEVICE_TASK {
+    TTG_DEVICE_AWAIT(ttg::device::select(v1.b, v2.b));
     if (key < NUM_TASKS) {
-      co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
-                                    ttg::device::send<1>(key+1, std::move(v2)));
+      TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
+                                    ttg::device::send<1>(key+1, std::move(v2))));
     }
   } , edges(fuse(I2N1, N2N1), fuse(I2N2, N2N2)), edges(N2N1, N2N2));
 
@@ -99,13 +100,13 @@ auto make_ttg<4>() {
       send<3>(0, A{});
     }, edges(), edges(I2N1, I2N2, I2N3, I2N4));
 
-  auto next = make_tt<ES, int>([=](const int &key, A&& v1, A&& v2, A&& v3, A&& v4) -> ttg::device::Task {
-    co_await ttg::device::select(v1.b, v2.b, v3.b, v4.b);
+  auto next = make_tt<ES, int>([=](const int &key, A&& v1, A&& v2, A&& v3, A&& v4) -> TTG_DEVICE_TASK {
+    TTG_DEVICE_AWAIT(ttg::device::select(v1.b, v2.b, v3.b, v4.b));
     if (key < NUM_TASKS) {
-      co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
+      TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
                                     ttg::device::send<1>(key+1, std::move(v2)),
                                     ttg::device::send<2>(key+1, std::move(v3)),
-                                    ttg::device::send<3>(key+1, std::move(v4)));
+                                    ttg::device::send<3>(key+1, std::move(v4))));
     }
   }, edges(fuse(I2N1, N2N1), fuse(I2N2, N2N2),
            fuse(I2N3, N2N3), fuse(I2N4, N2N4)),
@@ -132,17 +133,17 @@ auto make_ttg<8>() {
       send<7>(0, A{});
     }, edges(), edges(I2N1, I2N2, I2N3, I2N4, I2N5, I2N6, I2N7, I2N8));
 
-  auto next = make_tt<ES, int>([=](const int &key, auto&& v1, auto&& v2, auto&& v3, auto&& v4, auto&& v5, auto&& v6, auto&& v7, auto&& v8) -> ttg::device::Task {
-    co_await ttg::device::select(v1.b, v2.b, v3.b, v4.b, v5.b, v6.b, v7.b, v8.b);
+  auto next = make_tt<ES, int>([=](const int &key, auto&& v1, auto&& v2, auto&& v3, auto&& v4, auto&& v5, auto&& v6, auto&& v7, auto&& v8) -> TTG_DEVICE_TASK {
+    TTG_DEVICE_AWAIT(ttg::device::select(v1.b, v2.b, v3.b, v4.b, v5.b, v6.b, v7.b, v8.b));
     if (key < NUM_TASKS) {
-      co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
+      TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(v1)),
                                     ttg::device::send<1>(key+1, std::move(v2)),
                                     ttg::device::send<2>(key+1, std::move(v3)),
                                     ttg::device::send<3>(key+1, std::move(v4)),
                                     ttg::device::send<4>(key+1, std::move(v5)),
                                     ttg::device::send<5>(key+1, std::move(v6)),
                                     ttg::device::send<6>(key+1, std::move(v7)),
-                                    ttg::device::send<7>(key+1, std::move(v8)));
+                                    ttg::device::send<7>(key+1, std::move(v8))));
     }
   }, edges(fuse(I2N1, N2N1), fuse(I2N2, N2N2), fuse(I2N3, N2N3), fuse(I2N4, N2N4), fuse(I2N5, N2N5), fuse(I2N6, N2N6), fuse(I2N7, N2N7), fuse(I2N8, N2N8)),
      edges(N2N1, N2N2, N2N3, N2N4, N2N5, N2N6, N2N7, N2N8));
@@ -158,10 +159,10 @@ auto make_ttg<0>() {
 
   auto init = make_tt<void>([](std::tuple<Out<int, void>> &outs) { sendk<0>(0, outs); }, edges(), edges(I2N));
 
-  auto next = make_tt<ES>([](const int& key) -> ttg::device::Task {
-    co_await ttg::device::select();
+  auto next = make_tt<ES>([](const int& key) -> TTG_DEVICE_TASK {
+    TTG_DEVICE_AWAIT(ttg::device::select());
     if (key < NUM_TASKS) {
-      co_await ttg::device::forward(ttg::device::sendk<0>(key+1));
+      TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::sendk<0>(key+1)));
     }
   }, edges(fuse(I2N, N2N)), edges(N2N));
 
@@ -189,6 +190,11 @@ void run_bench()
   ttg_fence(ttg_default_execution_context());
   auto t1 = now();
 
+#if defined(TTG_DEVICE_USE_FIBERS)
+  std::cout << "device tasks: fibers" << std::endl;
+#else
+  std::cout << "device tasks: coroutines" << std::endl;
+#endif
   std::cout << "# of tasks = " << NUM_TASKS << std::endl;
   std::cout << "time elapsed (microseconds) = " << duration_in_mus(t0, t1) << ", avg " << duration_in_mus(t0, t1) / (double)NUM_TASKS << std::endl;
 }

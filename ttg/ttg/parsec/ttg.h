@@ -701,6 +701,59 @@ namespace ttg_parsec {
 
   namespace detail {
 
+#ifdef TTG_HAVE_COROUTINE
+    /* Uniform access to the device task of a task, whether its body runs as a coroutine
+     * (ttg::device::Task) or as a fiber (see ttg/device/fiber.h). Both share the state
+     * machine in ttg::device::detail::device_task_state. */
+
+    /* @return true if the task's body is a device task (coroutine or fiber) */
+    inline bool is_device_task(const parsec_ttg_task_base_t *task) {
+      return task->coroutine_id == ttg::TaskCoroutineID::DeviceTask
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+             || task->coroutine_id == ttg::TaskCoroutineID::DeviceFiber
+#endif  // TTG_HAVE_DEVICE_FIBERS
+          ;
+    }
+
+    /* @return the state of the task's (suspended) device task */
+    inline ttg::device::detail::device_task_state &device_state_of(parsec_ttg_task_base_t *task) {
+      assert(nullptr != task->suspended_task_address);
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+      if (task->coroutine_id == ttg::TaskCoroutineID::DeviceFiber) {
+        return ttg::device::detail::device_fiber::from_address(task->suspended_task_address)->state();
+      }
+#endif  // TTG_HAVE_DEVICE_FIBERS
+      assert(task->coroutine_id == ttg::TaskCoroutineID::DeviceTask);
+      return ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address).promise();
+    }
+
+    /* resume the task's suspended device task; the caller sets up the thread-local task context */
+    inline void resume_device_task(parsec_ttg_task_base_t *task) {
+      assert(nullptr != task->suspended_task_address);
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+      if (task->coroutine_id == ttg::TaskCoroutineID::DeviceFiber) {
+        ttg::device::detail::device_fiber::from_address(task->suspended_task_address)->resume();
+        return;
+      }
+#endif  // TTG_HAVE_DEVICE_FIBERS
+      assert(task->coroutine_id == ttg::TaskCoroutineID::DeviceTask);
+      ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address).resume();
+    }
+
+    /* destroy the task's device task (coroutine frame or fiber); does not reset suspended_task_address */
+    inline void destroy_device_task(parsec_ttg_task_base_t *task) {
+      assert(nullptr != task->suspended_task_address);
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+      if (task->coroutine_id == ttg::TaskCoroutineID::DeviceFiber) {
+        ttg::device::detail::device_fiber::from_address(task->suspended_task_address)->destroy();
+        return;
+      }
+#endif  // TTG_HAVE_DEVICE_FIBERS
+      assert(task->coroutine_id == ttg::TaskCoroutineID::DeviceTask);
+      ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address).destroy();
+    }
+#endif  // TTG_HAVE_COROUTINE
+
     const parsec_symbol_t parsec_taskclass_param0 = {
       .flags = PARSEC_SYMBOL_IS_STANDALONE|PARSEC_SYMBOL_IS_GLOBAL,
       .name = "HASH0",
@@ -795,7 +848,7 @@ namespace ttg_parsec {
       parsec_ttg_task_base_t *task = parsec_ttg_caller;
       if (task == nullptr || task->dev_ptr == nullptr) return false;
 #ifdef TTG_HAVE_COROUTINE
-      if (task->coroutine_id != ttg::TaskCoroutineID::DeviceTask) return false;
+      if (!is_device_task(task)) return false;
 #endif // TTG_HAVE_COROUTINE
       /* The callbacks of every member of the task's batch ring run when the ring re-enters the
        * device scheduler (or from complete_stage if none does), so a batch leader submitting
@@ -1381,9 +1434,8 @@ namespace ttg_parsec {
       const void *type_tag = &ttg::device::detail::coop_type_tag<Key, Args...>;
 
       /* the caller is suspended in its own coop() call, so its arguments are registered */
-      [[maybe_unused]] auto caller_handle =
-          ttg::device::detail::device_task_handle_type::from_address(caller->suspended_task_address);
-      assert(caller_handle.promise().batch_args_type() == type_tag);
+      [[maybe_unused]] auto &caller_state = device_state_of(caller);
+      assert(caller_state.batch_args_type() == type_tag);
 
       /* the list was built by the leader of the caller's group, see device_static_submit;
        * do not look at its members, which may have completed */
@@ -1399,8 +1451,7 @@ namespace ttg_parsec {
         auto *mtask = reinterpret_cast<parsec_ttg_task_base_t *>(cur->ec);
         bool is_member = false;
         if (nullptr != mtask->suspended_task_address) {
-          auto handle = ttg::device::detail::device_task_handle_type::from_address(mtask->suspended_task_address);
-          auto &promise = handle.promise();
+          auto &promise = device_state_of(mtask);
           if (promise.state() == ttg::device::detail::TTG_DEVICE_CORO_WAIT_BATCH &&
               promise.batch_args_type() == type_tag) {
             /* the arguments are registered together with entering WAIT_BATCH */
@@ -1417,7 +1468,7 @@ namespace ttg_parsec {
         cur = (parsec_gpu_task_t *)cur->list_item.list_next;
       } while (cur != ring_head);
       /* the caller is the first member of its group resumed, see device_static_submit */
-      assert(!members->empty() && &(*members)[0].args() == caller_handle.promise().batch_args_erased());
+      assert(!members->empty() && &(*members)[0].args() == caller_state.batch_args_erased());
 
       std::shared_ptr<const members_t> shared = std::move(members);
       head_base->dev_ptr->batch_members = shared;
@@ -1813,8 +1864,7 @@ namespace ttg_parsec {
         }
         auto *ctask = (task_t *)candidate->ec;
         if (nullptr == ctask->suspended_task_address ||
-            ttg::device::detail::device_task_handle_type::from_address(ctask->suspended_task_address)
-                    .promise().state() != ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER) {
+            detail::device_state_of(ctask).state() != ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER) {
           return 1;  // not fresh off its select() (e.g., queued for a pushout): keep scanning
         }
         bool ok;
@@ -1893,8 +1943,7 @@ namespace ttg_parsec {
       auto member_state = [](parsec_gpu_task_t *member_gpu_task) {
         task_t *mtask = (task_t *)member_gpu_task->ec;
         if (nullptr == mtask->suspended_task_address) return ttg::device::detail::TTG_DEVICE_CORO_COMPLETE;
-        auto h = ttg::device::detail::device_task_handle_type::from_address(mtask->suspended_task_address);
-        return h.promise().state();
+        return detail::device_state_of(mtask).state();
       };
 
       /* gpu_task is the ring head; on a later entry it may already have
@@ -2099,8 +2148,7 @@ namespace ttg_parsec {
       {
         auto member_batch_type = [](parsec_gpu_task_t *member_gpu_task) -> const void * {
           task_t *mtask = (task_t *)member_gpu_task->ec;
-          auto h = ttg::device::detail::device_task_handle_type::from_address(mtask->suspended_task_address);
-          return h.promise().batch_args_type();
+          return detail::device_state_of(mtask).batch_args_type();
         };
         while (true) {
           /* the group of the first member, from the ring head, still waiting in coop() */
@@ -2235,8 +2283,7 @@ namespace ttg_parsec {
     /* @return true if the task's coroutine is suspended in ttg::device::suspend() */
     static bool device_task_is_suspended(task_t *task) {
       if (nullptr == task->suspended_task_address) return false;
-      auto dev_task = ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address);
-      return dev_task.promise().state() == ttg::device::detail::TTG_DEVICE_CORO_SUSPENDED;
+      return detail::device_state_of(task).state() == ttg::device::detail::TTG_DEVICE_CORO_SUSPENDED;
     }
 
     /**
@@ -2384,11 +2431,8 @@ namespace ttg_parsec {
         return PARSEC_HOOK_RETURN_DONE;
       }
 
-      // get the device task from the coroutine handle
-      auto dev_task = ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address);
-
-      // get the promise which contains the views
-      ttg::device::detail::device_task_promise_type& dev_data = dev_task.promise();
+      // the state of the device task (coroutine or fiber)
+      ttg::device::detail::device_task_state& dev_data = detail::device_state_of(task);
 
       parsec_gpu_task_t *gpu_task = task->dev_ptr->gpu_task;
 
@@ -2406,7 +2450,7 @@ namespace ttg_parsec {
         detail::parsec_ttg_caller = task;
         auto old_output_tls_ptr = task->tt->outputs_tls_ptr_accessor();
         task->tt->set_outputs_tls_ptr();
-        dev_task.resume();
+        detail::resume_device_task(task);
         task->tt->set_outputs_tls_ptr(old_output_tls_ptr);
         detail::parsec_ttg_caller = nullptr;
         assert(dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_SENDOUT ||
@@ -2480,6 +2524,33 @@ namespace ttg_parsec {
     }
 #endif  // TTG_HAVE_DEVICE
 
+    /* invoke the task body with the task's key and inputs; returns what the body returns */
+    static decltype(auto) invoke_op_body(task_t *task) {
+      ttT *baseobj = task->tt;
+      derivedT *obj = static_cast<derivedT *>(baseobj);
+      if constexpr (!ttg::meta::is_void_v<keyT> && !ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
+        auto input = make_tuple_of_ref_from_array(task, std::make_index_sequence<numinvals>{});
+        return baseobj->op(task->key, std::move(input), obj->output_terminals);
+      } else if constexpr (!ttg::meta::is_void_v<keyT> && ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
+        return baseobj->op(task->key, obj->output_terminals);
+      } else if constexpr (ttg::meta::is_void_v<keyT> && !ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
+        auto input = make_tuple_of_ref_from_array(task, std::make_index_sequence<numinvals>{});
+        return baseobj->op(std::move(input), obj->output_terminals);
+      } else {
+        return baseobj->op(obj->output_terminals);
+      }
+    }
+
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+    /* A device task body returning void runs as a fiber (see ttg/device/fiber.h) */
+    static constexpr bool op_runs_as_fiber() {
+      return derived_has_device_op() && std::is_void_v<decltype(invoke_op_body(std::declval<task_t *>()))>;
+    }
+
+    /* entry point of a device task's fiber; the task's inputs live on the fiber's stack */
+    static void fiber_entry(void *arg) { invoke_op_body(static_cast<task_t *>(arg)); }
+#endif  // TTG_HAVE_DEVICE_FIBERS
+
     static parsec_hook_return_t static_op(parsec_task_t *parsec_task) {
 
       task_t *task = (task_t*)parsec_task;
@@ -2501,18 +2572,18 @@ namespace ttg_parsec {
         assert(detail::parsec_ttg_caller == nullptr);
         detail::parsec_ttg_caller = static_cast<detail::parsec_ttg_task_base_t*>(task);
 
-        if constexpr (!ttg::meta::is_void_v<keyT> && !ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
-          auto input = make_tuple_of_ref_from_array(task, std::make_index_sequence<numinvals>{});
-          TTG_PROCESS_TT_OP_RETURN(suspended_task_address, task->coroutine_id, baseobj->op(task->key, std::move(input), obj->output_terminals));
-        } else if constexpr (!ttg::meta::is_void_v<keyT> && ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
-          TTG_PROCESS_TT_OP_RETURN(suspended_task_address, task->coroutine_id, baseobj->op(task->key, obj->output_terminals));
-        } else if constexpr (ttg::meta::is_void_v<keyT> && !ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
-          auto input = make_tuple_of_ref_from_array(task, std::make_index_sequence<numinvals>{});
-          TTG_PROCESS_TT_OP_RETURN(suspended_task_address, task->coroutine_id, baseobj->op(std::move(input), obj->output_terminals));
-        } else if constexpr (ttg::meta::is_void_v<keyT> && ttg::meta::is_empty_tuple_v<input_values_tuple_type>) {
-          TTG_PROCESS_TT_OP_RETURN(suspended_task_address, task->coroutine_id, baseobj->op(obj->output_terminals));
-        } else {
-          ttg::abort();
+#if defined(TTG_HAVE_DEVICE_FIBERS)
+        if constexpr (op_runs_as_fiber()) {
+          /* run the body on its own stack until it suspends for the first time; like a
+           * coroutine, it stays around (in state COMPLETE) if it returns right away */
+          auto *fiber = ttg::device::detail::device_fiber::create(&fiber_entry, task);
+          task->coroutine_id = ttg::TaskCoroutineID::DeviceFiber;
+          task->suspended_task_address = suspended_task_address = fiber->address();
+          fiber->resume();
+        } else
+#endif  // TTG_HAVE_DEVICE_FIBERS
+        {
+          TTG_PROCESS_TT_OP_RETURN(suspended_task_address, task->coroutine_id, invoke_op_body(task));
         }
         detail::parsec_ttg_caller = nullptr;
       }
@@ -2522,16 +2593,15 @@ namespace ttg_parsec {
         assert(task->coroutine_id != ttg::TaskCoroutineID::Invalid);
 
 #ifdef TTG_HAVE_DEVICE
-        if (task->coroutine_id == ttg::TaskCoroutineID::DeviceTask) {
-          ttg::device::Task coro = ttg::device::detail::device_task_handle_type::from_address(suspended_task_address);
+        if (detail::is_device_task(task)) {
           assert(detail::parsec_ttg_caller == nullptr);
           detail::parsec_ttg_caller = static_cast<detail::parsec_ttg_task_base_t*>(task);
           // TODO: unify the outputs tls handling
           auto old_output_tls_ptr = task->tt->outputs_tls_ptr_accessor();
           task->tt->set_outputs_tls_ptr();
-          coro.resume();
-          if (coro.completed()) {
-            coro.destroy();
+          detail::resume_device_task(task);
+          if (detail::device_state_of(task).complete()) {
+            detail::destroy_device_task(task);
             suspended_task_address = nullptr;
           }
           task->tt->set_outputs_tls_ptr(old_output_tls_ptr);
@@ -4979,12 +5049,9 @@ namespace ttg_parsec {
       if (task->suspended_task_address) {
         assert(task->coroutine_id != ttg::TaskCoroutineID::Invalid);
 #ifdef TTG_HAVE_DEVICE
-        if (task->coroutine_id == ttg::TaskCoroutineID::DeviceTask) {
-          // get the device task from the coroutine handle
-          auto dev_task = ttg::device::detail::device_task_handle_type::from_address(task->suspended_task_address);
-
-          // get the promise which contains the views
-          auto& dev_data = dev_task.promise();  // by reference: the promise owns the sends
+        if (detail::is_device_task(task)) {
+          // the state of the device task (coroutine or fiber), which owns the sends
+          auto& dev_data = detail::device_state_of(task);
 
           assert(dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_SENDOUT ||
                  dev_data.state() == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE);
@@ -4999,7 +5066,7 @@ namespace ttg_parsec {
             task->tt->set_outputs_tls_ptr(old_output_tls_ptr);
             detail::parsec_ttg_caller = nullptr;
           }
-          dev_task.destroy(); // safe to destroy the coroutine now
+          detail::destroy_device_task(task); // safe to destroy the coroutine (or fiber) now
         }
 #endif // TTG_HAVE_DEVICE
         /* the coroutine should have completed and we cannot access the promise anymore */

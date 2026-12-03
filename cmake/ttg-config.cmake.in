@@ -24,6 +24,8 @@ set(TTG_HAVE_DPCPP @TTG_HAVE_DPCPP@)
 set(TTG_HAVE_DEVICE @TTG_HAVE_DEVICE@)
 set(TTG_HAVE_COROUTINE @TTG_HAVE_COROUTINE@)
 set(TTG_HAVE_PARSEC_DEV_BATCH @TTG_HAVE_PARSEC_DEV_BATCH@)
+set(TTG_HAVE_DEVICE_FIBERS @TTG_HAVE_DEVICE_FIBERS@)
+set(TTG_ULT_USE_BOOST_CONTEXT @TTG_ULT_USE_BOOST_CONTEXT@)
 
 # make TTG CMake modules discoverable + load AddTTGExecutable by default
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_LIST_DIR}/modules")
@@ -53,6 +55,11 @@ endif()
 # if C++ coroutines were used discover same version of them
 if (NOT TARGET std::coroutine AND CXX_COROUTINE_COMPONENT)
   find_package(CXXStdCoroutine MODULE QUIET REQUIRED COMPONENTS "${CXX_COROUTINE_COMPONENT}")
+endif()
+
+# device fibers on Boost.Context: TTG links Boost::context
+if (TTG_HAVE_DEVICE_FIBERS AND TTG_ULT_USE_BOOST_CONTEXT AND NOT TARGET Boost::context)
+  find_dependency(boost_context CONFIG HINTS "@boost_context_DIR@")
 endif()
 
 # Load device runtime support if enabled

@@ -33,6 +33,13 @@
 /** whether TTG has any device programming model (CUDA/HIP/LEVEL_ZERO) support */
 #cmakedefine TTG_HAVE_DEVICE
 
+/** whether device task bodies returning void run as stackful fibers (see ttg/device/fiber.h) */
+#cmakedefine TTG_HAVE_DEVICE_FIBERS
+
+/** the user-level thread backend of device fibers (see ttg/util/ult.h) */
+#cmakedefine TTG_ULT_USE_BOOST_CONTEXT
+#cmakedefine TTG_ULT_USE_UCONTEXT
+
 /** whether the linked PaRSEC supports GPU kernel batching (see ttg::device::coop) */
 #cmakedefine TTG_HAVE_PARSEC_DEV_BATCH
 

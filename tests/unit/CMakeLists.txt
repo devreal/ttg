@@ -16,9 +16,12 @@ set(ut_libs Catch2::Catch2)
 # coroutine tests
 # we definitely have TARGET std::coroutine
 if (CXXStdCoroutine_FOUND)
-    list(APPEND ut_src fibonacci-coro.cc device_broadcast.cc)
+    list(APPEND ut_src fibonacci-coro.cc device_broadcast.cc device_fiber.cc)
     if (TTG_HAVE_CUDA)
         list(APPEND ut_src device_coro.cc device_stream_scratch.cc cuda_kernel.cu)
+        if (TTG_HAVE_DEVICE_FIBERS)
+            list(APPEND ut_src device_coro_fiber.cc)
+        endif(TTG_HAVE_DEVICE_FIBERS)
     endif(TTG_HAVE_CUDA)
     list(APPEND ut_libs std::coroutine)
 endif(CXXStdCoroutine_FOUND)

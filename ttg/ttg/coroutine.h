@@ -217,7 +217,9 @@ namespace ttg {
     /// -> ttg::resumable_task
     ResumableTask,
     /// -> ttg::device::Task
-    DeviceTask
+    DeviceTask,
+    /// device task run as a fiber (a device task body returning void, see ttg/device/fiber.h)
+    DeviceFiber
   };
 
 }  // namespace ttg

@@ -52,10 +52,19 @@ if (TARGET tiledarray)
 
     if (TTG_HAVE_CUDA)
       add_ttg_executable(chain-ttg-cuda task-benchmarks/chain-ttg-dev.cc LINK_LIBRARIES tiledarray RUNTIMES "parsec")
+      if (TTG_HAVE_DEVICE_FIBERS)
+        # same source, device tasks run as fibers instead of coroutines
+        add_ttg_executable(chain-ttg-cuda-fiber task-benchmarks/chain-ttg-dev.cc LINK_LIBRARIES tiledarray
+                           COMPILE_DEFINITIONS TTG_DEVICE_USE_FIBERS=1 RUNTIMES "parsec")
+      endif(TTG_HAVE_DEVICE_FIBERS)
     endif(TTG_HAVE_CUDA)
 
     if (TTG_HAVE_HIP)
       add_ttg_executable(chain-ttg-hip task-benchmarks/chain-ttg-dev.cc LINK_LIBRARIES tiledarray RUNTIMES "parsec")
+      if (TTG_HAVE_DEVICE_FIBERS)
+        add_ttg_executable(chain-ttg-hip-fiber task-benchmarks/chain-ttg-dev.cc LINK_LIBRARIES tiledarray
+                           COMPILE_DEFINITIONS TTG_DEVICE_USE_FIBERS=1 RUNTIMES "parsec")
+      endif(TTG_HAVE_DEVICE_FIBERS)
     endif(TTG_HAVE_HIP)
 endif()
 
@@ -67,6 +76,27 @@ if (TARGET MADworld)
     add_ttg_executable(mrattg-streaming madness/mrattg_streaming.cc mragl.cc mratwoscale.cc mradomain.h mrafunctiondata.h mrafunctionfunctor.h mrafunctionnode.h mragl.h mrahash.h mrakey.h mramisc.h mramxm.h mrarange.h mrasimpletensor.h mratwoscale.h mratypes.h LINK_LIBRARIES blaspp MADworld)
   endif ()
 endif (TARGET MADworld)
+
+# coroutines vs. fibers (user-level threads): cost of the suspension mechanism of device tasks, no GPU required
+if (TTG_HAVE_COROUTINE)
+  add_executable(device-switch-bench task-benchmarks/device-switch-bench.cc)
+  target_link_libraries(device-switch-bench PRIVATE ttg)
+  if (NOT TARGET Boost::context)
+    find_package(boost_context CONFIG QUIET)
+  endif()
+  if (TARGET Boost::context)
+    target_link_libraries(device-switch-bench PRIVATE Boost::context)
+    target_compile_definitions(device-switch-bench PRIVATE TTG_BENCH_HAVE_BOOST_CONTEXT=1)
+  endif()
+  include(CheckSymbolExists)
+  set(CMAKE_REQUIRED_DEFINITIONS -D_XOPEN_SOURCE=600 -D_DARWIN_C_SOURCE)
+  check_symbol_exists(swapcontext "ucontext.h" TTG_HAVE_SWAPCONTEXT)
+  unset(CMAKE_REQUIRED_DEFINITIONS)
+  if (TTG_HAVE_SWAPCONTEXT)
+    target_compile_definitions(device-switch-bench PRIVATE TTG_BENCH_HAVE_UCONTEXT=1
+                               $<$<PLATFORM_ID:Darwin>:_XOPEN_SOURCE=600;_DARWIN_C_SOURCE>)
+  endif()
+endif(TTG_HAVE_COROUTINE)
 
 add_ttg_executable(wavefront-wf wavefront/wavefront-wf.cc SINGLERANKONLY)
 add_ttg_executable(wavefront-wf2 wavefront/wavefront-wf2.cc SINGLERANKONLY)

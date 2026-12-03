@@ -74,6 +74,8 @@ set(ttg_device_headers
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/device.h
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/task.h
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/scratch.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/fiber.h
+        ${CMAKE_CURRENT_SOURCE_DIR}/ttg/device/portable.h
     )
 set(ttg-headers
         ${CMAKE_CURRENT_SOURCE_DIR}/ttg.h
@@ -133,6 +135,20 @@ if (TARGET std::coroutine)
           ${CMAKE_CURRENT_SOURCE_DIR}/ttg/coroutine.h
           )
 endif ()
+if (TTG_HAVE_DEVICE_FIBERS)
+  list(APPEND ttg-util-headers
+          ${CMAKE_CURRENT_SOURCE_DIR}/ttg/util/ult.h
+          ${CMAKE_CURRENT_SOURCE_DIR}/ttg/util/ult_stack.h
+          )
+  if (TTG_ULT_USE_BOOST_CONTEXT)
+    list(APPEND ttg-deps Boost::context)
+    list(APPEND ttg-util-headers ${CMAKE_CURRENT_SOURCE_DIR}/ttg/util/ult_boost.h)
+  endif()
+  if (TTG_ULT_USE_UCONTEXT)
+    list(APPEND ttg-defs ${TTG_ULT_COMPILE_DEFINITIONS})
+    list(APPEND ttg-util-headers ${CMAKE_CURRENT_SOURCE_DIR}/ttg/util/ult_ucontext.h)
+  endif()
+endif (TTG_HAVE_DEVICE_FIBERS)
 if (TTG_HAVE_CUDA)
   list(APPEND ttg-deps CUDA::cudart)
 endif (TTG_HAVE_CUDA)

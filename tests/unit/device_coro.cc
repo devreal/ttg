@@ -2,6 +2,7 @@
 #include <catch2/catch_all.hpp>
 
 #include "ttg.h"
+#include "ttg/device/portable.h"
 
 #include "ttg/serialization.h"
 
@@ -67,7 +68,12 @@ static_assert(madness::is_serializable_v<madness::archive::BufferVisitorArchive<
 static_assert(ttg::detail::has_buffer_apply_v<nested_value_t>);
 
 
+#if defined(TTG_DEVICE_USE_FIBERS)
+/* compiled a second time as fibers, see device_coro_fiber.cc */
+TEST_CASE("Device-fiber", "[device][fiber]") {
+#else
 TEST_CASE("Device", "coro") {
+#endif
   SECTION("buffer-inspection") {
     value_t v1;
     std::size_t i = 0;
@@ -82,24 +88,24 @@ TEST_CASE("Device", "coro") {
   SECTION("devicebuf") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       //ttg::print("device_task key ", key);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(val.db));
       /* once we're back here the data has been transferred */
       CHECK(val.db.current_device_ptr() != nullptr);
 
       /* NO KERNEL */
 
       /* here we suspend to wait for a kernel to complete */
-      co_await ttg::device::wait();
+      TTG_DEVICE_AWAIT(ttg::device::wait());
 
       /* we're back, the kernel executed and we can send */
       if (key < 10) {
         /* TODO: should we move the view in here if we want to get the device side data */
         //ttg::send<0>(key+1, std::move(val));
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -116,11 +122,11 @@ TEST_CASE("Device", "coro") {
   SECTION("devicebuf-inc") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       //ttg::print("device_task key ", key);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(val.db));
       /* once we're back here the data has been transferred */
       CHECK(val.db.current_device_ptr() != nullptr);
 
@@ -132,7 +138,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
       /* here we suspend to wait for a kernel to complete */
-      co_await ttg::device::wait(val.db);
+      TTG_DEVICE_AWAIT(ttg::device::wait(val.db));
 
       std::cout << "KEY " << key << " VAL OUT DEV " << *val.db.current_device_ptr() << " VAL OUT HOST " << *val.db.host_ptr() << std::endl;
 
@@ -145,7 +151,7 @@ TEST_CASE("Device", "coro") {
       if (key < 10) {
         /* TODO: should we move the view in here if we want to get the device side data */
         //ttg::send<0>(key+1, std::move(val));
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -164,12 +170,12 @@ TEST_CASE("Device", "coro") {
   SECTION("scratch") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = 0.0;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::Allocate);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -179,7 +185,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
       /* here we suspend to wait for a kernel to complete */
-      co_await ttg::device::wait(ds);
+      TTG_DEVICE_AWAIT(ttg::device::wait(ds));
 
 #ifdef TTG_HAVE_CUDA
       /* the scratch is allocated but no data is transferred in; it's incremented once */
@@ -192,7 +198,7 @@ TEST_CASE("Device", "coro") {
         //ttg::send<0>(key+1, std::move(val));
         /* NOTE: we use co_await here instead of co_return because co_return destroys all local variables first;
          *       we will not return from this co_await!*/
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -206,12 +212,12 @@ TEST_CASE("Device", "coro") {
   SECTION("scratch-syncin") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = key;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::SyncIn);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -221,7 +227,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
       /* here we suspend to wait for a kernel to complete */
-      co_await ttg::device::wait(ds);
+      TTG_DEVICE_AWAIT(ttg::device::wait(ds));
 
 #ifdef TTG_HAVE_CUDA
       /* scratch is increment once per task, so it should be the same as key */
@@ -234,7 +240,7 @@ TEST_CASE("Device", "coro") {
         //ttg::send<0>(key+1, std::move(val));
         /* NOTE: we use co_await here instead of co_return because co_return destroys all local variables first;
          *       we will not return from this co_await!*/
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -248,12 +254,12 @@ TEST_CASE("Device", "coro") {
   SECTION("scratch-value-out") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = 0.0;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::Allocate);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -263,7 +269,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
       /* here we suspend to wait for a kernel to complete */
-      co_await ttg::device::wait(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::wait(ds, val.db));
 
 #ifdef TTG_HAVE_CUDA
       /* buffer is increment once per task, so it should be 1 */
@@ -276,7 +282,7 @@ TEST_CASE("Device", "coro") {
         //ttg::send<0>(key+1, std::move(val));
         /* NOTE: we use co_await here instead of co_return because co_return destroys all local variables first;
          *       we will not return from this co_await!*/
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -293,12 +299,12 @@ TEST_CASE("Device", "coro") {
     ttg::Ptr<value_t> ptr;
     int last_key = 0;
     constexpr const int num_iter = 10;
-    auto fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = key;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::SyncIn);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -308,7 +314,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
       /* here we suspend to wait for a kernel and the out-transfer to complete */
-      co_await ttg::device::wait(val.db, ds);
+      TTG_DEVICE_AWAIT(ttg::device::wait(val.db, ds));
 
 #ifdef TTG_HAVE_CUDA
       /* buffer is increment once per task, so it should be the same as key */
@@ -319,7 +325,7 @@ TEST_CASE("Device", "coro") {
       /* we're back, the kernel executed and we can send */
       if (key < num_iter) {
         //ttg::send<0>(key+1, std::move(val));
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       } else {
         /* exfiltrate the value */
         /* TODO: what consistency do we expect from get_ptr? */
@@ -370,10 +376,10 @@ TEST_CASE("Device", "coro") {
     auto htt = ttg::make_tt(host_fn, ttg::edges(d2h), ttg::edges(h2d),
                             "host_task", {"d2h"}, {"h2d"});
 
-    auto device_fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+    auto device_fn = [&](const int& key, value_t&& val) -> TTG_DEVICE_TASK {
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(val.db));
 
       /* call a kernel */
 #ifdef TTG_HAVE_CUDA
@@ -382,13 +388,13 @@ TEST_CASE("Device", "coro") {
 
       /* here we suspend to wait for a kernel to complete */
       //co_await ttg::device::wait(val.db);
-      co_await ttg::device::wait();
+      TTG_DEVICE_AWAIT(ttg::device::wait());
 
       /* we're back, the kernel executed and we can send */
       if (key < 10) {
         /* TODO: should we move the view in here if we want to get the device side data */
         std::cout << "Sending to host key " << key+1 <<std::endl;
-        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+        TTG_DEVICE_AWAIT(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
       }
     };
 
@@ -402,12 +408,12 @@ TEST_CASE("Device", "coro") {
   SECTION("loop") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](int key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](int key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = 1.0;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::Allocate);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -423,7 +429,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
         /* here we suspend to wait for a kernel and the out-transfer to complete */
-        co_await ttg::device::wait(val.db);
+        TTG_DEVICE_AWAIT(ttg::device::wait(val.db));
 
 #ifdef TTG_HAVE_CUDA
         /* buffer is increment once per task, so it should be the same as key */
@@ -443,12 +449,12 @@ TEST_CASE("Device", "coro") {
   SECTION("loop-scratchout") {
 
     ttg::Edge<int, value_t> edge;
-    auto fn = [&](int key, value_t&& val) -> ttg::device::Task {
+    auto fn = [&](int key, value_t&& val) -> TTG_DEVICE_TASK {
       double scratch = -10.0;
       ttg::devicescratch<double> ds = ttg::make_scratch(&scratch, ttg::scope::SyncIn);
 
       /* wait for the view to be available on the device */
-      co_await ttg::device::select(ds, val.db);
+      TTG_DEVICE_AWAIT(ttg::device::select(ds, val.db));
       /* once we're back here the data has been transferred */
       CHECK(ds.device_ptr()  != nullptr);
 
@@ -464,7 +470,7 @@ TEST_CASE("Device", "coro") {
 #endif // TTG_HAVE_CUDA
 
         /* here we suspend to wait for a kernel and the out-transfer to complete */
-        co_await ttg::device::wait(val.db, ds);
+        TTG_DEVICE_AWAIT(ttg::device::wait(val.db, ds));
 
 #ifdef TTG_HAVE_CUDA
         /* buffer is increment once per task, so it should be the same as key */
@@ -480,10 +486,52 @@ TEST_CASE("Device", "coro") {
     ttg::ttg_fence(ttg::default_execution_context());
   }
 
+#if defined(TTG_DEVICE_USE_FIBERS)
+  SECTION("mixed-coroutine-fiber") {
+    /* a coroutine and a fiber device task incrementing a buffer in turns, in one graph */
+    ttg::Edge<int, value_t> c2f, f2c;
+    auto coro_fn = [&](const int& key, value_t&& val) -> ttg::device::Task {
+      co_await ttg::device::select(val.db);
+#ifdef TTG_HAVE_CUDA
+      increment_buffer(val.db.current_device_ptr(), val.db.size(), nullptr, 0);
+#endif // TTG_HAVE_CUDA
+      co_await ttg::device::wait(val.db);
+#ifdef TTG_HAVE_CUDA
+      CHECK(static_cast<int>(*val.db.host_ptr()) == key+1);
+#endif // TTG_HAVE_CUDA
+      if (key < 10) {
+        co_await ttg::device::forward(ttg::device::send<0>(key+1, std::move(val)));
+      }
+    };
+    auto fiber_fn = [&](const int& key, value_t&& val) {
+      ttg::device::await(ttg::device::select(val.db));
+#ifdef TTG_HAVE_CUDA
+      increment_buffer(val.db.current_device_ptr(), val.db.size(), nullptr, 0);
+#endif // TTG_HAVE_CUDA
+      ttg::device::await(ttg::device::wait(val.db));
+#ifdef TTG_HAVE_CUDA
+      CHECK(static_cast<int>(*val.db.host_ptr()) == key+1);
+#endif // TTG_HAVE_CUDA
+      if (key < 10) {
+        ttg::device::await(ttg::device::forward(ttg::device::send<0>(key+1, std::move(val))));
+      }
+    };
+    auto tc = ttg::make_tt<ttg::ExecutionSpace::CUDA>(coro_fn, ttg::edges(f2c), ttg::edges(c2f),
+                                                      "coro_task", {"f2c"}, {"c2f"});
+    auto tf = ttg::make_tt<ttg::ExecutionSpace::CUDA>(fiber_fn, ttg::edges(c2f), ttg::edges(f2c),
+                                                      "fiber_task", {"c2f"}, {"f2c"});
+    ttg::make_graph_executable(tc);
+    value_t v;
+    *v.db.host_ptr() = 0.0;
+    if (ttg::default_execution_context().rank() == 0) tc->invoke(0, std::move(v));
+    ttg::ttg_fence(ttg::default_execution_context());
+  }
+#endif // defined(TTG_DEVICE_USE_FIBERS)
+
   SECTION("empty-select") {
     ttg::Edge<void, void> edge;
-    auto fn = []() -> ttg::device::Task {
-      co_await ttg::device::select();
+    auto fn = []() -> TTG_DEVICE_TASK {
+      TTG_DEVICE_AWAIT(ttg::device::select());
       /* nothing else to do */
     };
     auto tt = ttg::make_tt<ttg::ExecutionSpace::CUDA>(fn, ttg::edges(edge), ttg::edges(),

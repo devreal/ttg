@@ -822,11 +822,145 @@ namespace ttg::device {
 
   namespace detail {
 
-    /* The promise type that stores the views provided by the
-    * application task coroutine on the first co_yield. It subsequently
-    * tracks the state of the task when it moves from waiting for transfers
-    * to waiting for the submitted kernel to complete. */
-    struct device_task_promise_type : public ttg::detail::pooled_coro_frame {
+    /**
+     * The state of a device task, shared by both implementations of device tasks:
+     * the coroutine (part of device_task_promise_type, below) and the stackful fiber
+     * (part of device_fiber, see ttg/device/fiber.h). Tracks the state of the task as it
+     * moves from waiting for transfers to waiting for the submitted kernel to complete,
+     * and holds the task's sends and batch arguments. The enter_* transitions implement
+     * everything that happens when a task suspends at one of the device task's
+     * suspension points (ttg::device::select, wait, wait_final, coop, suspend, and the
+     * final send/forward), so that both implementations have identical semantics.
+     */
+    struct device_task_state {
+
+      template<typename... Ts>
+      void enter_select(detail::to_device_t<Ts...>& a) {
+        check_first_select();
+        auto arr = detail::extract_buffer_data(a, std::make_index_sequence<sizeof...(Ts)>{});
+        [[maybe_unused]] bool need_transfer = !(TTG_IMPL_NS::register_device_memory(ttg::span(arr)));
+        /* TODO: are we allowed to not suspend here and launch the kernel directly? */
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER;
+      }
+
+      void enter_select(detail::to_device_t<Input>& a) {
+        check_first_select();
+        [[maybe_unused]] bool need_transfer = !(TTG_IMPL_NS::register_device_memory(a.input.span()));
+        /* TODO: are we allowed to not suspend here and launch the kernel directly? */
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER;
+      }
+
+      /* the matching post-resume step is wait_kernel_t::await_resume */
+      template<typename... Ts>
+      void enter_wait(detail::wait_kernel_t<Ts...>& a) {
+        if constexpr (sizeof...(Ts) > 0) {
+          TTG_IMPL_NS::mark_device_out(a.ties);
+        }
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_KERNEL;
+      }
+
+      template<typename... Ts>
+      void enter_wait_final(detail::wait_final_t<Ts...>& a) {
+        if constexpr (sizeof...(Ts) > 0) {
+          TTG_IMPL_NS::mark_device_out(a.ties);
+          /* the host copies become current once the transfers queued above complete,
+           * which happens before the task is resumed; update the metadata now, while
+           * the device still holds the task's data */
+          TTG_IMPL_NS::post_device_out(a.ties);
+        }
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL;
+      }
+
+      void enter_sendout(device::detail::send_list&& v) {
+        m_sends = std::move(v);
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+      }
+
+      void enter_sendout(std::vector<device::detail::send_t>&& v) {
+        m_sends.clear();
+        for (auto& send : v) m_sends.push_back(send);
+        v.clear();
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+      }
+
+      void enter_sendout(device::detail::send_t&& v) {
+        m_sends.clear();
+        m_sends.push_back(std::forward<device::detail::send_t>(v));
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+      }
+
+      /* @return the state to restore once the task is resumed */
+      ttg_device_coro_state enter_suspend() {
+        auto resume_state = m_state;
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_SUSPENDED;
+        return resume_state;
+      }
+
+      /* called before suspending in ttg::device::coop(), which then calls set_batch_args */
+      void check_coop() const {
+        if (nullptr != m_batch_args_erased) {
+          throw std::runtime_error("Repeated ttg::device::coop() calls are not allowed: "
+                                   "a device task may join a batch only once.");
+        }
+      }
+
+      /* invoked when suspending in ttg::device::coop(); not for direct use */
+      void set_batch_args(void* erased_args_tuple, const void* type_tag) {
+        m_batch_args_erased = erased_args_tuple;
+        m_batch_args_type = type_tag;
+        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_BATCH;
+      }
+
+      /* @return the tag identifying the coop<Key, Args...>() instantiation this task
+       * called (see coop_type_tag), or nullptr if it never called coop() */
+      const void* batch_args_type() const { return m_batch_args_type; }
+
+      /* @return the (type-erased) tuple of references this task passed to
+       * ttg::device::coop(), or nullptr if it never called coop(). Only
+       * meaningful while this task is suspended at TTG_DEVICE_CORO_WAIT_BATCH
+       * or later. Used by TTG_IMPL_NS::make_batch_view to read back the
+       * arguments of every task collected into a batch. */
+      void* batch_args_erased() const { return m_batch_args_erased; }
+
+      bool complete() const {
+        return m_state == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE;
+      }
+
+      /* execute all pending send and broadcast operations */
+      void do_sends() {
+        m_sends.run();
+      }
+
+      ttg_device_coro_state state() const {
+        return m_state;
+      }
+
+      void set_state(ttg_device_coro_state state) {
+        m_state = state;
+      }
+
+    protected:
+      /* The backend stages exactly the buffers passed to the first select();
+       * buffers passed to any later select() would silently never be made
+       * available on the device, so reject it outright. */
+      void check_first_select() {
+        if (m_selected) {
+          throw std::runtime_error("Repeated ttg::device::select() calls are not allowed: "
+                                   "a device task may select its buffers only once.");
+        }
+        m_selected = true;
+      }
+
+      device::detail::send_list m_sends;
+      ttg_device_coro_state m_state = ttg::device::detail::TTG_DEVICE_CORO_STATE_NONE;
+      void* m_batch_args_erased = nullptr;
+      const void* m_batch_args_type = nullptr;
+      bool m_selected = false;
+    };
+
+    /* The promise type of ttg::device::Task: the coroutine implementation of device
+     * tasks. All state transitions are implemented by device_task_state. */
+    struct device_task_promise_type : public ttg::detail::pooled_coro_frame, public device_task_state {
 
       /* do not suspend the coroutine on first invocation, we want to run
       * the coroutine immediately and suspend when we get the device transfers.
@@ -845,113 +979,52 @@ namespace ttg::device {
         return {};
       }
 
-      /* Allow co_await on a tuple */
-      template<typename... Views>
-      ttg::suspend_always await_transform(std::tuple<Views&...> &views) {
-        return yield_value(views);
-      }
-
       template<typename... Ts>
       ttg::suspend_always await_transform(detail::to_device_t<Ts...>&& a) {
-        check_first_select();
-        auto arr = detail::extract_buffer_data(a, std::make_index_sequence<sizeof...(Ts)>{});
-        bool need_transfer = !(TTG_IMPL_NS::register_device_memory(ttg::span(arr)));
-        /* TODO: are we allowed to not suspend here and launch the kernel directly? */
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER;
-        return {};
-      }
-
-      ttg::suspend_always await_transform(detail::to_device_t<Input>&& a) {
-        check_first_select();
-        bool need_transfer = !(TTG_IMPL_NS::register_device_memory(a.input.span()));
-        /* TODO: are we allowed to not suspend here and launch the kernel directly? */
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_TRANSFER;
+        enter_select(a);
         return {};
       }
 
       template<typename... Ts>
       auto await_transform(detail::wait_kernel_t<Ts...>&& a) {
-        //std::cout << "yield_value: wait_kernel_t" << std::endl;
-        if constexpr (sizeof...(Ts) > 0) {
-          TTG_IMPL_NS::mark_device_out(a.ties);
-        }
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_KERNEL;
+        enter_wait(a);
         return a;
       }
 
       template<typename... Ts>
       auto await_transform(detail::wait_final_t<Ts...>&& a) {
-        if constexpr (sizeof...(Ts) > 0) {
-          TTG_IMPL_NS::mark_device_out(a.ties);
-          /* the host copies become current once the transfers queued above complete,
-           * which happens before the task is resumed; update the metadata now, while
-           * the device still holds the task's data */
-          TTG_IMPL_NS::post_device_out(a.ties);
-        }
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_FINAL;
+        enter_wait_final(a);
         return a;
       }
 
       ttg::suspend_always await_transform(device::detail::send_list&& v) {
-        m_sends = std::move(v);
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+        enter_sendout(std::move(v));
         return {};
       }
 
       ttg::suspend_always await_transform(std::vector<device::detail::send_t>&& v) {
-        m_sends.clear();
-        for (auto& send : v) m_sends.push_back(send);
-        v.clear();
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+        enter_sendout(std::move(v));
         return {};
       }
 
       ttg::suspend_always await_transform(device::detail::send_t&& v) {
-        m_sends.clear();
-        m_sends.push_back(std::forward<device::detail::send_t>(v));
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_SENDOUT;
+        enter_sendout(std::forward<device::detail::send_t>(v));
         return {};
       }
 
       detail::suspend_awaiter await_transform(detail::suspend_t&&) {
-        auto resume_state = m_state;
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_SUSPENDED;
+        auto resume_state = enter_suspend();
         return detail::suspend_awaiter{m_state, resume_state};
       }
 
       template <typename Key, typename... Args>
       auto await_transform(detail::coop_t<Key, Args...>&& a) {
-        if (nullptr != m_batch_args_erased) {
-          throw std::runtime_error("Repeated ttg::device::coop() calls are not allowed: "
-                                   "a device task may join a batch only once.");
-        }
+        check_coop();
         return detail::coop_awaiter<Key, Args...>{a.args};
       }
 
-      /* invoked by coop_awaiter::await_suspend; not for direct use */
-      void set_batch_args(void* erased_args_tuple, const void* type_tag) {
-        m_batch_args_erased = erased_args_tuple;
-        m_batch_args_type = type_tag;
-        m_state = ttg::device::detail::TTG_DEVICE_CORO_WAIT_BATCH;
-      }
-
-      /* @return the tag identifying the coop<Key, Args...>() instantiation this task
-       * called (see coop_type_tag), or nullptr if it never called coop() */
-      const void* batch_args_type() const { return m_batch_args_type; }
-
-      /* @return the (type-erased) tuple of references this task passed to
-       * ttg::device::coop(), or nullptr if it never called coop(). Only
-       * meaningful while this task is suspended at TTG_DEVICE_CORO_WAIT_BATCH
-       * or later. Used by TTG_IMPL_NS::make_batch_view to read back the
-       * arguments of every task collected into a batch. */
-      void* batch_args_erased() const { return m_batch_args_erased; }
-
       void return_void() {
         m_state = ttg::device::detail::TTG_DEVICE_CORO_COMPLETE;
-      }
-
-      bool complete() const {
-        return m_state == ttg::device::detail::TTG_DEVICE_CORO_COMPLETE;
       }
 
       ttg::device::Task get_return_object() { return {detail::device_task_handle_type::from_promise(*this)}; }
@@ -966,36 +1039,6 @@ namespace ttg::device {
         }
         throw; // fwd
       }
-
-      //using iterator = std::vector<device_obj_view>::iterator;
-
-      /* execute all pending send and broadcast operations */
-      void do_sends() {
-        m_sends.run();
-      }
-
-      auto state() {
-        return m_state;
-      }
-
-    private:
-      /* The backend stages exactly the buffers passed to the first select();
-       * buffers passed to any later select() would silently never be made
-       * available on the device, so reject it outright. */
-      void check_first_select() {
-        if (m_selected) {
-          throw std::runtime_error("Repeated ttg::device::select() calls are not allowed: "
-                                   "a device task may select its buffers only once.");
-        }
-        m_selected = true;
-      }
-
-      device::detail::send_list m_sends;
-      ttg_device_coro_state m_state = ttg::device::detail::TTG_DEVICE_CORO_STATE_NONE;
-      void* m_batch_args_erased = nullptr;
-      const void* m_batch_args_type = nullptr;
-      bool m_selected = false;
-
     };
 
   } // namespace detail
@@ -1102,3 +1145,6 @@ namespace ttg::device {
 #endif // TTG_HAVE_COROUTINE
 
 #endif // TTG_DEVICE_TASK_H
+
+/* device tasks as fibers: ttg::device::await (outside the include guard, see fiber.h) */
+#include "ttg/device/fiber.h"
